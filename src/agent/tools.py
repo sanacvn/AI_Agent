@@ -429,16 +429,22 @@ class ToolRegistry:
         start_iso: str,
         end_iso: str,
         description: str = "",
+        reminder_minutes: int | None = None,
     ) -> dict[str, Any]:
         service = self._calendar_service()
         start_value = self._calendar_event_datetime_value(start_iso)
         end_value = self._calendar_event_datetime_value(end_iso)
-        event = {
+        event: dict[str, Any] = {
             "summary": summary,
             "description": description,
-            "start": {"dateTime": start_value},
-            "end": {"dateTime": end_value},
+            "start": {"dateTime": start_value, "timeZone": self.settings.timezone},
+            "end": {"dateTime": end_value, "timeZone": self.settings.timezone},
         }
+        if reminder_minutes is not None:
+            event["reminders"] = {
+                "useDefault": False,
+                "overrides": [{"method": "popup", "minutes": int(reminder_minutes)}],
+            }
         try:
             created = service.events().insert(
                 calendarId=self.settings.google_calendar_id,
@@ -450,6 +456,8 @@ class ToolRegistry:
             "id": created.get("id"),
             "htmlLink": created.get("htmlLink"),
             "summary": created.get("summary"),
+            "start": (created.get("start") or {}).get("dateTime", start_value),
+            "end": (created.get("end") or {}).get("dateTime", end_value),
         }
 
     async def calendar_check_setup(self) -> dict[str, Any]:
@@ -629,6 +637,58 @@ class ToolRegistry:
             "document_url": self._google_docs_url(resolved_document_id),
             "word_count": len(updated_content.split()),
         }
+
+    async def google_docs_mark_task(
+        self,
+        task_text: str,
+        done: bool = True,
+        document_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Toggle a single checklist line without rewriting the rest of the doc."""
+        clean_task = task_text.strip()
+        for prefix in ("- ", "[ ]", "[x]", "[X]"):
+            if clean_task.startswith(prefix):
+                clean_task = clean_task[len(prefix):].strip()
+        if not clean_task:
+            return {"ok": False, "error": "task_text cannot be empty."}
+
+        source_mark, target_mark = ("[ ]", "[x]") if done else ("[x]", "[ ]")
+        try:
+            resolved_document_id = self._google_docs_resolve_document_id(document_id)
+            document = self._google_docs_load_document(resolved_document_id, readonly=False)
+            content = self._google_docs_plain_text(document)
+            match = None
+            for line in content.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("- "):
+                    stripped = stripped[2:].strip()
+                if stripped.lower().startswith(source_mark) and clean_task.lower() in stripped.lower():
+                    match = line.strip()
+                    break
+            if not match:
+                return {
+                    "ok": False,
+                    "error": f"Task '{clean_task}' dengan status {source_mark} tidak ditemukan di dokumen.",
+                }
+            replacement = match.replace(source_mark, target_mark, 1)
+            self._google_docs_service(readonly=False).documents().batchUpdate(
+                documentId=resolved_document_id,
+                body={
+                    "requests": [
+                        {
+                            "replaceAllText": {
+                                "containsText": {"text": match, "matchCase": True},
+                                "replaceText": replacement,
+                            }
+                        }
+                    ]
+                },
+            ).execute()
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        except HttpError as exc:
+            return self._google_docs_http_error(exc)
+        return {"ok": True, "document_id": resolved_document_id, "updated_line": replacement}
 
     async def google_docs_check_setup(self, document_id: str | None = None) -> dict[str, Any]:
         service_account_file = self.settings.google_service_account_file

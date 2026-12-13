@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -298,24 +299,37 @@ class DynamicNaggingService:
 
     @staticmethod
     def _classify_reply(text: str) -> str | None:
-        lowered = text.lower().strip()
-        if any(token in lowered for token in ("udah selesai", "sudah selesai", "kelar", "beres", "done")):
+        lowered = re.sub(r"[!?.,~]+", " ", text.lower()).strip()
+        lowered = re.sub(r"\s+", " ", lowered)
+        negation = r"(?:belum|blm|bel|nggak|ngga|enggak|gak|ga|tidak|ndak|nda)"
+        done_words = r"(?:selesai|kelar|beres|done|rampung|finish|finished)"
+
+        # "belum kelar", "nggak beres-beres": explicitly NOT done.
+        not_done = re.search(rf"\b{negation}\s+(?:\w+\s+)?{done_words}", lowered)
+        if not not_done and re.search(rf"\b(?:udah|sudah|dah|udh)?\s*{done_words}\b", lowered):
             return "done"
-        if (
-            "30" in lowered
-            or "setengah jam" in lowered
-            or "nanti aja" in lowered
-            or "ingetin lagi" in lowered
-            or "ingatkan lagi" in lowered
-        ):
+
+        # "jangan 30 menit, sekarang aja": asking to work now beats the number.
+        work_now = re.search(
+            r"\b(?:kerjain|dikerjain|kerjakan|ngerjain|mulai|lanjut|otw ngerjain)\b.*\b(?:sekarang|skrg|aja|deh)\b"
+            r"|\bsekarang aja\b|\bsekarang deh\b|\bmulai sekarang\b|\b(?:aku|gue|gw|saya) kerjain\b"
+            r"|\bkerjain aja\b|\blagi (?:aku )?kerjain\b|\blagi ngerjain\b",
+            lowered,
+        )
+        snooze = re.search(
+            r"\b\d+\s*(?:menit|mnt|jam)\s*lagi\b|\b30\b|setengah jam|nanti aja|nanti dulu|ntar|"
+            r"ingetin lagi|ingatkan lagi|snooze|later",
+            lowered,
+        )
+        says_now = re.search(r"\b(?:sekarang|skrg|now)\b", lowered)
+        if snooze and not says_now:
             return "snooze"
-        if lowered in {"ya", "y", "yes", "ayo", "gas"}:
+        if work_now or says_now:
             return "work_now"
-        if any(
-            token in lowered
-            for token in ("kerjain sekarang", "dikerjain sekarang", "lanjut sekarang", "kerjain aja")
-        ):
+        if lowered in {"ya", "y", "yes", "ayo", "gas", "oke", "ok", "sip", "siap", "yuk"}:
             return "work_now"
+        if not_done:
+            return "snooze"
         return None
 
     @staticmethod
