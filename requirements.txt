@@ -1,5 +1,6 @@
 python-telegram-bot>=20.0
 langchain>=0.2.0
+langchain-classic>=1.0.0
 langchain-google-genai>=1.0.0
 langchain-community>=0.2.0
 google-generativeai>=0.5.0
@@ -13,3 +14,4 @@ playwright>=1.52.0
 beautifulsoup4>=4.13.4
 google-auth>=2.40.1
 google-api-python-client>=2.169.0
+pytest>=8.0

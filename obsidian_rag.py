@@ -9,7 +9,15 @@ import frontmatter
 from sentence_transformers import SentenceTransformer
 
 
-COLLECTION_NAME = "obsidian_vault"
+# v2: multilingual embeddings + cosine distance. Old "obsidian_vault" data is
+# left untouched; the new collection is filled on first search or /reindex.
+COLLECTION_NAME = "obsidian_vault_v2"
+EMBEDDING_MODEL = os.getenv(
+    "OBSIDIAN_EMBEDDING_MODEL",
+    "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+)
+CHUNK_WORDS = 180  # model input is ~128-256 tokens; longer chunks get cut off silently
+MIN_SCORE = float(os.getenv("OBSIDIAN_MIN_SCORE", "0.25"))
 
 
 def _vault_path() -> Path:
@@ -25,22 +33,22 @@ def _chroma_db_path() -> Path:
 
 @lru_cache(maxsize=1)
 def _embedder() -> SentenceTransformer:
-    return SentenceTransformer("all-MiniLM-L6-v2")
+    return SentenceTransformer(EMBEDDING_MODEL)
 
 
 def _collection():
     db_path = _chroma_db_path()
     db_path.mkdir(parents=True, exist_ok=True)
     client = chromadb.PersistentClient(path=str(db_path))
-    return client.get_or_create_collection(COLLECTION_NAME)
+    return client.get_or_create_collection(COLLECTION_NAME, metadata={"hnsw:space": "cosine"})
 
 
-def chunk_text(text: str, chunk_size: int = 500) -> list[str]:
+def chunk_text(text: str, chunk_size: int = CHUNK_WORDS) -> list[str]:
     words = text.split()
     if not words:
         return []
 
-    overlap = min(50, max(0, chunk_size - 1))
+    overlap = min(30, max(0, chunk_size - 1))
     step = max(1, chunk_size - overlap)
     chunks: list[str] = []
     for start_index in range(0, len(words), step):
@@ -57,7 +65,20 @@ def index_vault() -> None:
 
     collection = _collection()
     embedder = _embedder()
-    md_files = sorted(vault_path.rglob("*.md"))
+    md_files = [
+        path for path in sorted(vault_path.rglob("*.md"))
+        if not any(part.startswith(".") for part in path.relative_to(vault_path).parts)
+    ]
+
+    current = {str(path.relative_to(vault_path)) for path in md_files}
+    existing = collection.get(include=["metadatas"])
+    stale_ids = [
+        doc_id
+        for doc_id, meta in zip(existing.get("ids", []), existing.get("metadatas", []) or [])
+        if (meta or {}).get("filepath") not in current
+    ]
+    if stale_ids:
+        collection.delete(ids=stale_ids)
 
     for file_path in md_files:
         upsert_note_index(file_path, vault_path=vault_path, collection=collection, embedder=embedder)
@@ -76,12 +97,16 @@ def upsert_note_index(
 
     post = frontmatter.load(file_path)
     content = post.content or ""
+    relative_path = str(file_path.relative_to(active_vault_path))
+
+    # Drop old chunks of this note first, so a shortened note leaves no stale text.
+    active_collection.delete(where={"filepath": relative_path})
     if not content.strip():
         return
 
-    relative_path = str(file_path.relative_to(active_vault_path))
     title = str(post.get("title") or file_path.stem)
-    chunks = chunk_text(content, chunk_size=500)
+    # Prefix the title so short notes and title-only questions still match.
+    chunks = [f"{title}\n{chunk}" for chunk in chunk_text(content)]
 
     for chunk_index, chunk in enumerate(chunks):
         document_id = f"{relative_path}::chunk_{chunk_index}"
@@ -97,7 +122,12 @@ def upsert_note_index(
 def search_vault(query: str, n_results: int = 5) -> list[dict]:
     collection = _collection()
     if collection.count() == 0:
-        return []
+        try:
+            index_vault()
+        except (ValueError, FileNotFoundError):
+            return []
+        if collection.count() == 0:
+            return []
 
     embedder = _embedder()
     query_embedding = embedder.encode(query).tolist()
@@ -114,6 +144,8 @@ def search_vault(query: str, n_results: int = 5) -> list[dict]:
     for index, document in enumerate(documents):
         metadata = metadatas[index] if index < len(metadatas) else {}
         distance = distances[index] if index < len(distances) else 1.0
+        if 1 - distance < MIN_SCORE:
+            continue
         output.append(
             {
                 "content": document,

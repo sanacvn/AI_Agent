@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.tools import StructuredTool
+from pydantic import BaseModel, Field
 from langchain_classic.agents import AgentExecutor, create_tool_calling_agent
 
 from llm_setup import llm
@@ -46,11 +49,73 @@ def _as_text(result: dict[str, Any]) -> str:
     return json.dumps(result, ensure_ascii=False, indent=2, default=str)
 
 
+def to_local_wall_clock(value: str, timezone: str) -> str:
+    """Interpret a datetime from the LLM as local wall-clock time.
+
+    LLMs often append "Z" or "+00:00" to a time the user said in local time
+    ("jam 10" -> "10:00:00Z"), which Google Calendar then shifts by the UTC
+    offset (10:00 became 17:00 in Asia/Jakarta). The user always talks in
+    local time, so any offset from the model is dropped and the configured
+    timezone is attached instead. Date-only values become midnight local time.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return raw
+    normalized = raw.replace("Z", "").replace("z", "")
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return raw
+    return parsed.replace(tzinfo=ZoneInfo(timezone)).isoformat()
+
+
+class CalendarRangeInput(BaseModel):
+    start_iso: str = Field(
+        description=(
+            "Awal rentang, waktu LOKAL user, format YYYY-MM-DDTHH:MM:SS tanpa Z/offset. "
+            "Contoh: 2026-12-14T00:00:00"
+        )
+    )
+    end_iso: str = Field(
+        description="Akhir rentang, waktu LOKAL user, format YYYY-MM-DDTHH:MM:SS tanpa Z/offset."
+    )
+
+
+class CalendarCreateInput(BaseModel):
+    summary: str = Field(description="Judul event, singkat, contoh: 'Meeting skripsi'")
+    start_iso: str = Field(
+        description=(
+            "Jam mulai sesuai yang user sebut, waktu LOKAL, format YYYY-MM-DDTHH:MM:SS "
+            "tanpa Z/offset. 'jam 10' = 10:00:00, 'jam 3 sore' = 15:00:00."
+        )
+    )
+    end_iso: str = Field(
+        description=(
+            "Jam selesai, waktu LOKAL, format YYYY-MM-DDTHH:MM:SS tanpa Z/offset. "
+            "Kalau user tidak menyebut, pakai mulai + 30 menit."
+        )
+    )
+    description: str = Field(default="", description="Opsional: Konteks: ... / Target: ...")
+
+
+class DocsMarkTaskInput(BaseModel):
+    task_text: str = Field(
+        description="Teks task persis seperti di dokumen, tanpa '[ ]'. Contoh: 'Bab 3 thesis'"
+    )
+    done: bool = Field(default=True, description="true untuk centang [x], false untuk buka lagi [ ]")
+
+
 def _build_google_tools(settings: Settings) -> list[StructuredTool]:
     registry = ToolRegistry(settings)
+    timezone = settings.timezone
 
     async def calendar_list_events_fn(start_iso: str, end_iso: str) -> str:
-        return _as_text(await registry.calendar_list_events(start_iso, end_iso))
+        return _as_text(
+            await registry.calendar_list_events(
+                to_local_wall_clock(start_iso, timezone),
+                to_local_wall_clock(end_iso, timezone),
+            )
+        )
 
     async def calendar_create_event_fn(
         summary: str,
@@ -61,9 +126,10 @@ def _build_google_tools(settings: Settings) -> list[StructuredTool]:
         return _as_text(
             await registry.calendar_create_event(
                 summary=summary,
-                start_iso=start_iso,
-                end_iso=end_iso,
+                start_iso=to_local_wall_clock(start_iso, timezone),
+                end_iso=to_local_wall_clock(end_iso, timezone),
                 description=description,
+                reminder_minutes=10,
             )
         )
 
@@ -91,6 +157,9 @@ def _build_google_tools(settings: Settings) -> list[StructuredTool]:
             await registry.google_docs_replace(text=text, document_id=document_id)
         )
 
+    async def google_docs_mark_task_fn(task_text: str, done: bool = True) -> str:
+        return _as_text(await registry.google_docs_mark_task(task_text=task_text, done=done))
+
     async def google_docs_check_setup_fn(document_id: str | None = None) -> str:
         return _as_text(
             await registry.google_docs_check_setup(document_id=document_id)
@@ -100,12 +169,17 @@ def _build_google_tools(settings: Settings) -> list[StructuredTool]:
         StructuredTool.from_function(
             coroutine=calendar_list_events_fn,
             name="calendar_list_events",
-            description="List event Google Calendar dalam rentang waktu tertentu.",
+            description="List event Google Calendar dalam rentang waktu tertentu (waktu lokal user).",
+            args_schema=CalendarRangeInput,
         ),
         StructuredTool.from_function(
             coroutine=calendar_create_event_fn,
             name="calendar_create_event",
-            description="Buat event Google Calendar baru.",
+            description=(
+                "Buat event/reminder Google Calendar baru. Waktu ditulis apa adanya sesuai "
+                "ucapan user (waktu lokal), otomatis ada notifikasi 10 menit sebelumnya."
+            ),
+            args_schema=CalendarCreateInput,
         ),
         StructuredTool.from_function(
             coroutine=calendar_check_setup_fn,
@@ -125,7 +199,17 @@ def _build_google_tools(settings: Settings) -> list[StructuredTool]:
         StructuredTool.from_function(
             coroutine=google_docs_replace_fn,
             name="google_docs_replace",
-            description="Ganti isi utama Google Docs.",
+            description=(
+                "BAHAYA: hapus SELURUH isi Google Docs lalu ganti dengan teks baru. "
+                "Hanya pakai kalau user eksplisit minta reset/ganti seluruh dokumen. "
+                "Untuk centang task pakai google_docs_mark_task."
+            ),
+        ),
+        StructuredTool.from_function(
+            coroutine=google_docs_mark_task_fn,
+            name="google_docs_mark_task",
+            description="Centang satu task di Google Docs ([ ] jadi [x]) atau buka lagi, tanpa mengubah isi lain.",
+            args_schema=DocsMarkTaskInput,
         ),
         StructuredTool.from_function(
             coroutine=google_docs_check_setup_fn,

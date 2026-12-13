@@ -104,6 +104,30 @@ def _primary_paragraph(text: str) -> str:
     return paragraphs[0]
 
 
+def _split_for_telegram(text: str, limit: int = 4000) -> list[str]:
+    """Telegram rejects messages over 4096 chars, so split on line breaks."""
+    if len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            parts.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        parts.append(current)
+    return parts
+
+
 def _parse_iso_datetime(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -256,7 +280,12 @@ def _build_task_output(
 
     for line in live_context.splitlines():
         stripped = line.strip()
-        if stripped.startswith("[ ]") or stripped.startswith("[x]"):
+        if not stripped or stripped.startswith("- None from"):
+            continue
+        if stripped.lower().startswith("[x]"):
+            # Completed tasks are not shown as things still to do.
+            continue
+        if stripped.startswith("[ ]"):
             if "due:" in stripped:
                 if today_label in stripped:
                     today_lines.append(stripped)
@@ -446,12 +475,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 "prefetched_context": live_context,
             }
         )
-        reply_text = _primary_paragraph(_extract_reply(result))
+        reply_text = _extract_reply(result).strip()
         task_output = _build_task_output(tool_registry, live_context)
         full_reply = reply_text if task_output == "No tasks for today 🎉" else f"{reply_text}\n\n{task_output}"
         history.extend([HumanMessage(content=user_message), AIMessage(content=full_reply)])
         _trim_history(history, max_messages=20)
-        await update.message.reply_text(full_reply)
+        for part in _split_for_telegram(full_reply):
+            await update.message.reply_text(part)
     except Exception:
         logger.exception("Failed to handle message user_id=%s", user_id)
         await update.message.reply_text(
