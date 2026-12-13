@@ -7,9 +7,9 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 
 def _create_llm() -> ChatGoogleGenerativeAI:
     return ChatGoogleGenerativeAI(
-        model="gemini-3.1-flash-lite",
+        model=os.getenv("GEMINI_MODEL") or "gemini-3.1-flash-lite",
         google_api_key=os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"),
-        temperature=0.3,
+        temperature=0.1,
         convert_system_message_to_human=True,
     )
 
