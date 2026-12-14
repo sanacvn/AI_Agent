@@ -7,3 +7,12 @@ playwright-report/
 *.log
 service-account.json
 var/task_list.json
+
+# Data pribadi & lokal (jangan di-commit)
+.env
+.env.*
+.DS_Store
+chroma_db/
+var/
+projectAIv1/
+*.log
